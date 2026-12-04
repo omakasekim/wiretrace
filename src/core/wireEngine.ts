@@ -26,8 +26,8 @@ export function parseSseStream(raw: string): SseParseResult {
   const blocks = raw
     .replace(/\r\n/g, '\n')
     .split(/\n{2,}/)
-    .map((b) => b.trim())
-    .filter(Boolean);
+    .map((b) => b.replace(/^\n+|\n+$/g, ''))
+    .filter((b) => b.trim().length > 0);
 
   const frames: SseFrame[] = [];
   let cumulativeMs = 0;
@@ -47,10 +47,17 @@ export function parseSseStream(raw: string): SseParseResult {
       }
       if (line.startsWith('event:')) event = line.slice(6).trim();
       else if (line.startsWith('id:')) id = line.slice(3).trim();
-      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+      else if (line.startsWith('data:')) {
+        // Per the SSE spec, only a single leading space after the colon is
+        // stripped; any other whitespace is part of the payload (token chunks
+        // such as "Hello " depend on it).
+        const value = line.slice(5);
+        dataLines.push(value.startsWith(' ') ? value.slice(1) : value);
+      }
     }
 
     const rawData = dataLines.join('\n');
+    const trimmedData = rawData.trim();
     const deltaMs = explicitMs ?? (idx === 0 ? 140 : 28 + ((idx * 37) % 95));
     cumulativeMs += deltaMs;
 
@@ -59,11 +66,11 @@ export function parseSseStream(raw: string): SseParseResult {
     let parsedJson: Record<string, unknown> | undefined;
     let tokenChunk = '';
 
-    if (rawData === '[DONE]') {
+    if (trimmedData === '[DONE]') {
       tokenChunk = '';
-    } else if (rawData.startsWith('{') || rawData.startsWith('[')) {
+    } else if (trimmedData.startsWith('{') || trimmedData.startsWith('[')) {
       try {
-        const parsed = JSON.parse(rawData) as Record<string, unknown>;
+        const parsed = JSON.parse(trimmedData) as Record<string, unknown>;
         parsedJson = parsed;
         if (typeof parsed.delta === 'string') tokenChunk = parsed.delta;
         else if (typeof parsed.token === 'string') tokenChunk = parsed.token;
@@ -80,7 +87,7 @@ export function parseSseStream(raw: string): SseParseResult {
         malformed = true;
         errorReason = err instanceof Error ? err.message : 'Invalid JSON chunk';
       }
-    } else if (rawData.length === 0) {
+    } else if (trimmedData.length === 0) {
       malformed = true;
       errorReason = 'Empty SSE data payload';
     } else {
@@ -107,8 +114,9 @@ export function parseSseStream(raw: string): SseParseResult {
   const firstTokenFrame = frames.find((f) => f.tokenChunk.length > 0);
   const ttftMs = firstTokenFrame ? firstTokenFrame.cumulativeMs : frames[0]?.deltaMs ?? 0;
   const sortedDeltas = frames.map((f) => f.deltaMs).sort((a, b) => a - b);
+  // Nearest-rank percentile: the smallest value with at least 95% of samples <= it.
   const p95LatencyMs = sortedDeltas.length
-    ? sortedDeltas[Math.min(sortedDeltas.length - 1, Math.floor(sortedDeltas.length * 0.95))]
+    ? sortedDeltas[Math.max(0, Math.ceil(sortedDeltas.length * 0.95) - 1)]
     : 0;
   const tokensPerSec = cumulativeMs > 0 ? Number(((frames.filter((f) => f.tokenChunk).length / cumulativeMs) * 1000).toFixed(1)) : 0;
 
@@ -388,7 +396,9 @@ function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
   try {
     const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
     const pad = normalized.length % 4 ? '='.repeat(4 - (normalized.length % 4)) : '';
-    const decoded = atob(normalized + pad);
+    const binary = atob(normalized + pad);
+    const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
+    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     return JSON.parse(decoded) as Record<string, unknown>;
   } catch {
     return null;
@@ -396,7 +406,10 @@ function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
 }
 
 export function encodeBase64UrlJson(obj: Record<string, unknown>): string {
-  return btoa(JSON.stringify(obj)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
 export function inspectJwtAndCookie(jwtRaw: string, setCookieRaw: string, nowSec = Math.floor(Date.now() / 1000)): JwtAuditResult {
