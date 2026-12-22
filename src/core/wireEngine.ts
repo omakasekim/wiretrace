@@ -401,6 +401,38 @@ export interface SecurityFinding {
   detail: string;
 }
 
+export interface JwtLifecycle {
+  /** `no-exp` when the token has no numeric `exp` claim (or could not be decoded). */
+  state: 'active' | 'expired' | 'no-exp';
+  /** Seconds from now until `exp` (negative once expired); null without `exp`. */
+  remainingSec: number | null;
+  /** Share of the iat-to-exp lifetime already used (0-100); null when the issue time is unknown. */
+  pctUsed: number | null;
+  /** True when `iat` is a number before `exp` (or there is no `exp` to compare with). */
+  issuedAtKnown: boolean;
+}
+
+/** Compact duration: "<1m", "45m", "1h 30m", "3d 4h". */
+export function formatDurationSec(sec: number): string {
+  const s = Math.abs(sec);
+  if (s < 60) return '<1m';
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return h > 0 && d < 100 ? `${d}d ${h}h` : `${d}d`;
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  return `${m}m`;
+}
+
+/** Label for the lifecycle bar, plus a note when part of the window is unknown. */
+export function describeJwtLifecycle(l: JwtLifecycle): { label: string; note?: string } {
+  if (l.state === 'no-exp') return { label: 'NO EXPIRY', note: 'No numeric "exp" claim, so the token never expires on its own.' };
+  if (l.state === 'expired') return { label: `EXPIRED ${formatDurationSec(l.remainingSec ?? 0)} ago` };
+  const left = formatDurationSec(l.remainingSec ?? 0);
+  if (l.pctUsed === null) return { label: `${left} LEFT`, note: 'Issue time unknown ("iat" missing or not before "exp"): showing time left from "exp" only.' };
+  return { label: `${100 - l.pctUsed}% TTL REMAINING (${left} left)`, note: undefined };
+}
+
 export interface JwtAuditResult {
   validFormat: boolean;
   header: Record<string, unknown> | null;
@@ -409,7 +441,7 @@ export interface JwtAuditResult {
   issuedAt?: number;
   expiresAt?: number;
   isExpired: boolean;
-  lifecyclePct: number;
+  lifecycle: JwtLifecycle;
   cookieAttrs: Record<string, string | boolean>;
   findings: SecurityFinding[];
   score: number;
@@ -510,15 +542,21 @@ export function inspectJwtAndCookie(jwtRaw: string, setCookieRaw: string, nowSec
     }
   }
 
-  const iat = typeof payload?.iat === 'number' ? payload.iat : undefined;
-  const exp = typeof payload?.exp === 'number' ? payload.exp : undefined;
+  const rawIat = typeof payload?.iat === 'number' && Number.isFinite(payload.iat) ? payload.iat : undefined;
+  const exp = typeof payload?.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp : undefined;
   const isExpired = typeof exp === 'number' ? exp < nowSec : false;
-  const lifecyclePct =
-    iat !== undefined && exp !== undefined && exp > iat
-      ? Math.max(0, Math.min(100, Math.round(((nowSec - iat) / (exp - iat)) * 100)))
-      : isExpired
-        ? 100
-        : 25;
+  // Without a usable iat the share of the lifetime used is unknown: report only the time left from exp.
+  const windowKnown = rawIat !== undefined && exp !== undefined && exp > rawIat;
+  const lifecycle: JwtLifecycle =
+    exp === undefined
+      ? { state: 'no-exp', remainingSec: null, pctUsed: null, issuedAtKnown: rawIat !== undefined }
+      : {
+          state: isExpired ? 'expired' : 'active',
+          remainingSec: exp - nowSec,
+          pctUsed: isExpired ? 100 : windowKnown ? Math.max(0, Math.min(100, Math.round(((nowSec - rawIat!) / (exp - rawIat!)) * 100))) : null,
+          issuedAtKnown: windowKnown,
+        };
+  const iat = rawIat;
 
   const penalties = findings.reduce((s, f) => s + (f.severity === 'critical' ? 30 : f.severity === 'warning' ? 12 : 0), 0);
 
@@ -530,7 +568,7 @@ export function inspectJwtAndCookie(jwtRaw: string, setCookieRaw: string, nowSec
     issuedAt: iat,
     expiresAt: exp,
     isExpired,
-    lifecyclePct,
+    lifecycle,
     cookieAttrs,
     findings,
     score: Math.max(0, 100 - penalties),

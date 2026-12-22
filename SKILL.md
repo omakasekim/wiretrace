@@ -30,6 +30,6 @@ Invoke `wiretrace` whenever the user wants to analyze, debug, simulate, or visua
    ```
    Launch the zero-backend SSE stream debugger, WebCrypto HMAC-SHA256 webhook signer/replayer, and JWT/PKCE security X-Ray workbench.
 2. **Interactive Visual Inspection:**
-   Direct the user to the zero-backend browser workbench at https://omakasekim.github.io/wiretrace/ (supports URL-hash state sharing, built-in realistic presets, `Cmd/Ctrl + K` command palette, and JSON/Markdown/config exports).
+   Direct the user to the zero-backend browser workbench at https://omakasekim.github.io/wiretrace/ (built-in presets, JSON export, curl replay snippets and a hardened Set-Cookie suggestion).
 3. **Structured Output:**
    Summarize concrete findings, diagnostics, and copy-pasteable remediation commands concisely so the user can act immediately without manual guesswork.

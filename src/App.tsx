@@ -29,6 +29,7 @@ import {
   inspectJwtAndCookie,
   parseSseStream,
   SSE_PRESETS,
+  describeJwtLifecycle,
   type WebhookEvent,
 } from './core/wireEngine.ts';
 
@@ -87,6 +88,7 @@ export function App() {
 
   const selectedWh = webhooks.find((w) => w.id === selectedWhId) ?? webhooks[0];
   const jwtAudit = useMemo(() => inspectJwtAndCookie(jwtRaw, cookieRaw), [jwtRaw, cookieRaw]);
+  const lifecycleText = describeJwtLifecycle(jwtAudit.lifecycle);
 
   const selectWebhook = (wh: WebhookEvent) => {
     setSelectedWhId(wh.id);
@@ -611,18 +613,36 @@ export function App() {
               <div className="rounded-xl border border-slate-800 bg-[#090D16] p-4">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-bold uppercase tracking-wider text-slate-300">Token Lifecycle Window</span>
-                  <span className={`font-mono font-bold ${jwtAudit.isExpired ? 'text-rose-400' : 'text-emerald-400'}`}>
-                    {jwtAudit.isExpired ? 'EXPIRED' : `${100 - jwtAudit.lifecyclePct}% TTL REMAINING`}
+                  <span
+                    data-testid="jwt-lifecycle-label"
+                    className={`font-mono font-bold ${
+                      jwtAudit.lifecycle.state === 'active' ? 'text-emerald-400' : jwtAudit.lifecycle.state === 'expired' ? 'text-rose-400' : 'text-amber-300'
+                    }`}
+                  >
+                    {lifecycleText.label}
                   </span>
                 </div>
                 <div className="mt-3 h-3 w-full overflow-hidden rounded-full bg-slate-800">
-                  <div
-                    className={`h-full transition-all ${jwtAudit.isExpired ? 'bg-rose-500' : 'bg-gradient-to-r from-cyan-400 to-emerald-400'}`}
-                    style={{ width: `${jwtAudit.lifecyclePct}%` }}
-                  />
+                  {jwtAudit.lifecycle.pctUsed === null ? (
+                    // No known issue time (or no exp): there is no fraction of the lifetime to draw.
+                    <div
+                      className="h-full w-full opacity-40"
+                      style={{ backgroundImage: 'repeating-linear-gradient(135deg, #64748b 0 6px, transparent 6px 12px)' }}
+                    />
+                  ) : (
+                    <div
+                      className={`h-full transition-all ${jwtAudit.isExpired ? 'bg-rose-500' : 'bg-gradient-to-r from-cyan-400 to-emerald-400'}`}
+                      style={{ width: `${jwtAudit.lifecycle.pctUsed}%` }}
+                    />
+                  )}
                 </div>
+                {lifecycleText.note && (
+                  <div data-testid="jwt-lifecycle-note" className="mt-2 text-[11px] text-amber-200/90">
+                    {lifecycleText.note}
+                  </div>
+                )}
                 <div className="mt-2 flex justify-between font-mono text-[10px] text-slate-400">
-                  <span>iat: {jwtAudit.issuedAt ?? 'n/a'}</span>
+                  <span>iat: {jwtAudit.issuedAt ?? 'unknown'}</span>
                   <span>exp: {jwtAudit.expiresAt ?? 'missing'}</span>
                 </div>
               </div>

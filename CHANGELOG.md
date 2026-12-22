@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0 - 2026-12-22
+
+### Changed
+- JWT lifecycle bar: a token without `iat` showed "75% TTL REMAINING" from a hardcoded 25% used, and a token without `exp` showed the same. Now the bar reports what the claims support: with `iat` and `exp`, the share of the lifetime left plus the time left ("75% TTL REMAINING (45m left)"); without a usable `iat` (missing, not a number, or not before `exp`), only the time left from `exp` ("1h 30m LEFT"), a hatched bar and the note "Issue time unknown"; without `exp`, "NO EXPIRY"; once expired, "EXPIRED 2h ago". The audit result's `lifecyclePct` is replaced by `lifecycle` (`state`, `remainingSec`, `pctUsed` or null, `issuedAtKnown`). 6 new tests, written failing first.
+- SKILL.md listed URL-hash sharing, a Cmd/Ctrl+K palette and Markdown/config exports that the app does not have; it now lists what the app does.
+
 ## 1.1.0 - 2026-12-22
 
 ### Fixed
