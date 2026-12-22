@@ -6,16 +6,19 @@
 > **Interactive 3-mode protocol workbench:** SSE & LLM token stream debugger, Webhook payload mutator & replay lab, and JWT / OAuth / `Set-Cookie` security X-Ray.
 
 ## Modes
-1. **SSE & Token Stream Lab** — Frame-by-frame playback scrubber, inter-event latency waterfall, assembled token preview, and malformed JSON chunk highlighting.
+1. **SSE & Token Stream Lab** — Frame-by-frame playback scrubber, inter-event latency waterfall, assembled token preview, and malformed JSON chunk highlighting. Token text is read from `delta` / `token` / `text` strings, Anthropic Messages `delta.text`, and OpenAI Chat `choices[0].delta.content`; comment-only keep-alive blocks (`: ping`) are not counted as frames, and LF, CRLF and bare CR line endings are accepted. Inter-event timing comes from `: <n>ms` comments when present, otherwise from a fixed synthetic pattern.
 2. **Webhook Capture & Replay** — Inspect captured webhook headers, query parameters, HMAC status, mutate JSON payloads inline, and simulate replay deliveries.
-3. **Auth, JWT & Cookie X-Ray** — Client-side JWT header/claim decoding, token TTL lifecycle visualization, and automated checks for `alg:none`, missing/expired `exp`, `HttpOnly`, `Secure`, and `SameSite`.
+3. **Auth, JWT & Cookie X-Ray** — Client-side JWT header/claim decoding, token TTL lifecycle visualization, and automated checks for `alg:none`, symmetric HS256/384/512, unregistered algorithms, missing/expired `exp`, `HttpOnly`, `Secure`, and `SameSite`.
 
 ## Quickstart
 
 ```bash
 npm install
 npm run dev
+npm test && npm run build   # Node 22.12 or newer
 ```
+
+Release notes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Architecture
 - Pure TypeScript wire parsers & security auditors in `src/core/wireEngine.ts` (zero backend, zero external API keys).

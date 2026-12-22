@@ -22,9 +22,29 @@ export interface SseParseResult {
   tokensPerSec: number;
 }
 
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+
+/**
+ * Pulls the text token out of a parsed SSE JSON payload. Supported shapes:
+ * {"delta": "..."} (also OpenAI Responses), {"token"}, {"text"},
+ * Anthropic Messages {"delta": {"text": "..."}}, and OpenAI Chat
+ * {"choices": [{"delta": {"content": "..."}}]}. Only strings count.
+ */
+function extractTokenChunk(parsed: unknown): string {
+  if (!isObject(parsed)) return '';
+  const direct = str(parsed.delta) ?? str(parsed.token) ?? str(parsed.text);
+  if (direct !== undefined) return direct;
+  if (isObject(parsed.delta)) return str(parsed.delta.text) ?? '';
+  if (Array.isArray(parsed.choices) && isObject(parsed.choices[0]) && isObject(parsed.choices[0].delta)) {
+    return str(parsed.choices[0].delta.content) ?? '';
+  }
+  return '';
+}
+
 export function parseSseStream(raw: string): SseParseResult {
   const blocks = raw
-    .replace(/\r\n/g, '\n')
+    .replace(/\r\n?/g, '\n')
     .split(/\n{2,}/)
     .map((b) => b.replace(/^\n+|\n+$/g, ''))
     .filter((b) => b.trim().length > 0);
@@ -32,12 +52,16 @@ export function parseSseStream(raw: string): SseParseResult {
   const frames: SseFrame[] = [];
   let cumulativeMs = 0;
   let assembledText = '';
+  // Time from comment-only blocks (keep-alives such as ": ping") that precede a frame.
+  let carriedMs = 0;
 
-  blocks.forEach((block, idx) => {
+  blocks.forEach((block) => {
+    const idx = frames.length;
     let event = 'message';
     let id: string | undefined;
     const dataLines: string[] = [];
     let explicitMs: number | null = null;
+    let hasField = false;
 
     for (const line of block.split('\n')) {
       if (line.startsWith(':')) {
@@ -45,6 +69,7 @@ export function parseSseStream(raw: string): SseParseResult {
         if (msMatch) explicitMs = Number(msMatch[1]);
         continue;
       }
+      hasField = true;
       if (line.startsWith('event:')) event = line.slice(6).trim();
       else if (line.startsWith('id:')) id = line.slice(3).trim();
       else if (line.startsWith('data:')) {
@@ -56,9 +81,17 @@ export function parseSseStream(raw: string): SseParseResult {
       }
     }
 
+    // A block of only comments is a keep-alive, not an event (browsers dispatch
+    // nothing for it); its timing annotation counts toward the next frame.
+    if (!hasField) {
+      carriedMs += explicitMs ?? 0;
+      return;
+    }
+
     const rawData = dataLines.join('\n');
     const trimmedData = rawData.trim();
-    const deltaMs = explicitMs ?? (idx === 0 ? 140 : 28 + ((idx * 37) % 95));
+    const deltaMs = (explicitMs ?? (idx === 0 ? 140 : 28 + ((idx * 37) % 95))) + carriedMs;
+    carriedMs = 0;
     cumulativeMs += deltaMs;
 
     let malformed = false;
@@ -72,17 +105,7 @@ export function parseSseStream(raw: string): SseParseResult {
       try {
         const parsed = JSON.parse(trimmedData) as Record<string, unknown>;
         parsedJson = parsed;
-        if (typeof parsed.delta === 'string') tokenChunk = parsed.delta;
-        else if (typeof parsed.token === 'string') tokenChunk = parsed.token;
-        else if (typeof parsed.text === 'string') tokenChunk = parsed.text;
-        else if (
-          Array.isArray(parsed.choices) &&
-          parsed.choices[0] &&
-          typeof parsed.choices[0] === 'object'
-        ) {
-          const c0 = parsed.choices[0] as { delta?: { content?: string } };
-          tokenChunk = c0.delta?.content ?? '';
-        }
+        tokenChunk = extractTokenChunk(parsed);
       } catch (err) {
         malformed = true;
         errorReason = err instanceof Error ? err.message : 'Invalid JSON chunk';
@@ -392,6 +415,11 @@ export interface JwtAuditResult {
   score: number;
 }
 
+// Registered JWS asymmetric algorithms (RFC 7518, 8037, 8812, 9864), lower-cased.
+const ASYMMETRIC_JWS_ALGS = new Set([
+  'rs256', 'rs384', 'rs512', 'ps256', 'ps384', 'ps512', 'es256', 'es384', 'es512', 'es256k', 'eddsa', 'ed25519', 'ed448',
+]);
+
 function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
   try {
     const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
@@ -399,7 +427,9 @@ function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
     const binary = atob(normalized + pad);
     const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
     const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    return JSON.parse(decoded) as Record<string, unknown>;
+    const value: unknown = JSON.parse(decoded);
+    // A JOSE header and a JWT claims set must both be JSON objects.
+    return isObject(value) ? value : null;
   } catch {
     return null;
   }
@@ -422,11 +452,14 @@ export function inspectJwtAndCookie(jwtRaw: string, setCookieRaw: string, nowSec
   if (!validFormat || !header || !payload) {
     findings.push({ id: 'fmt', severity: 'critical', rule: 'JWT Structure', detail: 'Token does not contain valid 3-part base64url JWT segments.' });
   } else {
-    const alg = String(header.alg ?? '').toLowerCase();
+    const rawAlg = typeof header.alg === 'string' ? header.alg.trim() : '';
+    const alg = rawAlg.toLowerCase();
     if (!alg || alg === 'none') {
       findings.push({ id: 'alg', severity: 'critical', rule: 'Algorithm Verification', detail: 'Unsigned JWT ("alg": "none") allows trivial token forgery.' });
-    } else if (alg === 'hs256') {
-      findings.push({ id: 'alg', severity: 'warning', rule: 'Symmetric Algorithm', detail: 'HS256 shares a symmetric secret; prefer RS256/ES256/EdDSA for multi-service verification.' });
+    } else if (/^hs(256|384|512)$/.test(alg)) {
+      findings.push({ id: 'alg', severity: 'warning', rule: 'Symmetric Algorithm', detail: `${rawAlg} shares a symmetric secret; prefer RS256/ES256/EdDSA for multi-service verification.` });
+    } else if (!ASYMMETRIC_JWS_ALGS.has(alg)) {
+      findings.push({ id: 'alg', severity: 'warning', rule: 'Unrecognized Algorithm', detail: `"${rawAlg}" is not a registered JWS signing algorithm; verifiers should reject it.` });
     } else {
       findings.push({ id: 'alg', severity: 'pass', rule: 'Asymmetric Signature', detail: `Strong asymmetric algorithm "${header.alg}" configured.` });
     }
