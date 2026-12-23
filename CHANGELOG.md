@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Webhook replay invented its result: it showed "HTTP 200" with a random latency and "HMAC VALID" although nothing was sent or checked. It is now a dry run marked "NOT SENT", and the samples are marked as sample data.
+- Copied curl command: a payload starting with `@` made curl send a local file (`-d`); it now uses `--data-raw`. The query string was missing.
+- An empty signing secret left the previous signature on screen. Without WebCrypto, a placeholder text was used as the signature and the PKCE pair was a fixed, wrong one; both now show an error.
+- "Re-Sign RS256" attached a made-up signature and replaced `iss` and `aud`. It now signs with a throwaway RSA key and shows the public key.
+- JWT checks: a token with its signature stripped scored 100; `alg` was compared without case; `exp` in milliseconds passed; `exp` equal to the current second counted as active.
+- Cookie checks: `HttpOnly=` was reported as missing, and `SameSite=None` or an unknown value passed.
+- "Harden Cookie" dropped `Domain`, reset `Path` and forced `Max-Age=3600`, which turned a deletion cookie into a live one.
+- SSE: a comment with a very long digit run froze the page (200,000 digits: 15 s); `12.5ms` was read as 5 ms; OpenAI Responses text was assembled twice, with tool arguments mixed in; `retry`-only blocks counted as malformed; a byte order mark hid the first event.
+- Auto-repair destroyed valid events whose JSON spans several `data:` lines, and miscounted braces inside strings.
+
+### Added
+- Signatures in the Stripe, GitHub and Clerk (Svix) schemes, so the receiving service accepts the replay.
+- Checks for `nbf` in the future and for the `__Host-` and `__Secure-` cookie prefixes.
+
+### Changed
+- Synthetic frame timing is marked in the toolbar and in the JSON export; TTFT is "n/a" when no frame has text; "tok/s" is now "chunks/s", which is what it counts.
+
 ## 1.2.0 - 2026-12-22
 
 ### Changed

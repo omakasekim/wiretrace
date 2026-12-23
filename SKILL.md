@@ -1,13 +1,13 @@
 ---
 name: wiretrace
 description: >
-  Protocol workbench featuring SSE TTFT/p95 + JSON auto-repair, real WebCrypto HMAC-SHA256 webhook signer & curl replay, and JWT/Cookie + PKCE S256 security X-Ray.
+  Protocol workbench featuring SSE TTFT/p95 + JSON auto-repair, Stripe/GitHub/Clerk webhook signer (WebCrypto HMAC-SHA256) & curl replay, and JWT/Cookie + PKCE S256 security X-Ray.
 license: MIT
 ---
 
 # wiretrace
 
-Debugs streaming LLM SSE chunks, signs and replays HMAC webhooks in-browser with WebCrypto, and audits JWT/PKCE flows.
+Debugs streaming LLM SSE chunks, signs webhooks in-browser with WebCrypto and gives a curl command to replay them, and audits JWT/PKCE flows.
 
 - **Live Interactive Workbench:** https://omakasekim.github.io/wiretrace/
 - **Repository:** https://github.com/omakasekim/wiretrace

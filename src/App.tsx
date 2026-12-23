@@ -20,11 +20,13 @@ import {
 import {
   autoRepairSseJson,
   buildJwtPresets,
-  computeHmacSha256Hex,
   DEMO_WEBHOOKS,
   encodeBase64UrlJson,
   generateCurlSnippet,
   generatePkcePair,
+  signDemoRs256,
+  signWebhook,
+  type SignatureHeader,
   hardenSetCookieHeader,
   inspectJwtAndCookie,
   parseSseStream,
@@ -48,8 +50,8 @@ export function App() {
   const [webhooks, setWebhooks] = useState<WebhookEvent[]>(DEMO_WEBHOOKS);
   const [selectedWhId, setSelectedWhId] = useState<string>(DEMO_WEBHOOKS[0].id);
   const [editablePayload, setEditablePayload] = useState<string>(DEMO_WEBHOOKS[0].payload);
-  const [hmacSecret, setHmacSecret] = useState<string>('whsec_aether_local_demo_key');
-  const [liveHmacHex, setLiveHmacHex] = useState<string>('');
+  const [hmacSecret, setHmacSecret] = useState<string>('whsec_d2lyZXRyYWNlLWRlbW8ta2V5');
+  const [signature, setSignature] = useState<{ headers: SignatureHeader[]; error?: string }>({ headers: [] });
   const [copiedCurl, setCopiedCurl] = useState(false);
   const [replayBanner, setReplayBanner] = useState<string | null>(null);
 
@@ -59,24 +61,18 @@ export function App() {
   const [jwtRaw, setJwtRaw] = useState<string>(jwtPresets[0].jwt);
   const [cookieRaw, setCookieRaw] = useState<string>(jwtPresets[0].cookie);
   const [pkce, setPkce] = useState<{ verifier: string; challenge: string } | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    computeHmacSha256Hex(hmacSecret, editablePayload).then((hex) => {
-      if (active) setLiveHmacHex(hex);
-    });
-    return () => {
-      active = false;
-    };
-  }, [hmacSecret, editablePayload]);
+  const [demoKey, setDemoKey] = useState<string | null>(null);
+  const [cryptoError, setCryptoError] = useState<string | null>(null);
 
   const sseParsed = useMemo(() => parseSseStream(sseRaw), [sseRaw]);
-  const activeFrame = sseParsed.frames[Math.min(sseFrameIdx, Math.max(0, sseParsed.frames.length - 1))];
+  // The stream can get shorter while it is edited; never point past its last frame.
+  const frameIdx = Math.min(sseFrameIdx, Math.max(0, sseParsed.frames.length - 1));
+  const activeFrame = sseParsed.frames[frameIdx];
   const assembledUpToFrame = useMemo(
-    () => sseParsed.frames.slice(0, sseFrameIdx + 1).map((f) => f.tokenChunk).join(''),
-    [sseParsed.frames, sseFrameIdx],
+    () => sseParsed.frames.slice(0, frameIdx + 1).map((f) => f.tokenChunk).join(''),
+    [sseParsed.frames, frameIdx],
   );
-  const maxFrameMs = Math.max(1, ...sseParsed.frames.map((f) => f.deltaMs));
+  const maxFrameMs = sseParsed.frames.reduce((max, f) => Math.max(max, f.deltaMs), 1);
 
   useEffect(() => {
     if (!ssePlaying || sseParsed.frames.length === 0) return;
@@ -87,6 +83,19 @@ export function App() {
   }, [ssePlaying, sseParsed.frames.length]);
 
   const selectedWh = webhooks.find((w) => w.id === selectedWhId) ?? webhooks[0];
+
+  useEffect(() => {
+    if (!selectedWh) return;
+    let active = true;
+    signWebhook(selectedWh.provider, hmacSecret, editablePayload).then(
+      (headers) => active && setSignature({ headers }),
+      (err: Error) => active && setSignature({ headers: [], error: err.message }),
+    );
+    return () => {
+      active = false;
+    };
+  }, [hmacSecret, editablePayload, selectedWh]);
+
   const jwtAudit = useMemo(() => inspectJwtAndCookie(jwtRaw, cookieRaw), [jwtRaw, cookieRaw]);
   const lifecycleText = describeJwtLifecycle(jwtAudit.lifecycle);
 
@@ -95,7 +104,7 @@ export function App() {
     setEditablePayload(wh.payload);
   };
 
-  const replayMutatedWebhook = () => {
+  const addDryRun = () => {
     if (!selectedWh) return;
     let validJson = true;
     try {
@@ -103,21 +112,22 @@ export function App() {
     } catch {
       validJson = false;
     }
-    const replayed: WebhookEvent = {
+    const mutated: WebhookEvent = {
       ...selectedWh,
-      id: `wh_replay_${Date.now().toString().slice(-4)}`,
+      id: `wh_dry_${webhooks.length + 1}`,
       receivedAt: new Date().toTimeString().slice(0, 8),
-      statusCode: validJson ? 200 : 400,
-      latencyMs: Math.round(22 + Math.random() * 65),
-      signatureValid: true,
+      statusCode: null,
+      latencyMs: null,
+      headers: {
+        'content-type': 'application/json',
+        ...Object.fromEntries(signature.headers.map(([k, v]) => [k.toLowerCase(), v])),
+      },
       payload: editablePayload,
     };
-    setWebhooks((prev) => [replayed, ...prev]);
-    setSelectedWhId(replayed.id);
+    setWebhooks((prev) => [mutated, ...prev]);
+    setSelectedWhId(mutated.id);
     setReplayBanner(
-      validJson
-        ? `Replayed ${replayed.eventType} → HTTP 200 (${replayed.latencyMs}ms)`
-        : 'Replay failed with HTTP 400 (malformed JSON payload)',
+      `Dry run added, nothing was sent. Use "Copy curl Replay" to deliver it.${validJson ? '' : ' The payload is not valid JSON.'}`,
     );
     setTimeout(() => setReplayBanner(null), 2600);
   };
@@ -225,10 +235,15 @@ export function App() {
               </button>
             </div>
             <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
+              {sseParsed.syntheticTimingCount > 0 && (
+                <span data-testid="synthetic-timing" className="text-amber-200" title='Add ": 42ms" comment lines to give real timing'>
+                  {sseParsed.syntheticTimingCount === sseParsed.frames.length ? 'timing is synthetic' : `${sseParsed.syntheticTimingCount} frame(s) with synthetic timing`}
+                </span>
+              )}
               <span className="text-slate-300">{sseParsed.frames.length} frames</span>
-              <span className="text-sky-300">TTFT {sseParsed.ttftMs}ms</span>
+              <span className="text-sky-300">TTFT {sseParsed.ttftMs === null ? 'n/a' : `${sseParsed.ttftMs}ms`}</span>
               <span className="text-amber-300">p95 {sseParsed.p95LatencyMs}ms</span>
-              <span className="text-cyan-300">{sseParsed.tokensPerSec} tok/s</span>
+              <span className="text-cyan-300">{sseParsed.chunksPerSec} chunks/s</span>
               <span className={sseParsed.malformedCount ? 'text-rose-400' : 'text-emerald-400'}>
                 {sseParsed.malformedCount} malformed
               </span>
@@ -267,13 +282,13 @@ export function App() {
               <div className="rounded-xl border border-slate-800 bg-[#090D16] p-4">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-bold uppercase tracking-wider text-slate-300">
-                    Assembled Stream Preview (Frame #{sseFrameIdx + 1}/{sseParsed.frames.length})
+                    Assembled Stream Preview (Frame #{sseParsed.frames.length ? frameIdx + 1 : 0}/{sseParsed.frames.length})
                   </span>
                   <input
                     type="range"
                     min={0}
                     max={Math.max(0, sseParsed.frames.length - 1)}
-                    value={sseFrameIdx}
+                    value={frameIdx}
                     onChange={(e) => {
                       setSsePlaying(false);
                       setSseFrameIdx(Number(e.target.value));
@@ -294,7 +309,7 @@ export function App() {
                 </div>
                 <div className="space-y-1.5">
                   {sseParsed.frames.map((f) => {
-                    const active = f.index === sseFrameIdx;
+                    const active = f.index === frameIdx;
                     const barW = Math.max(6, Math.round((f.deltaMs / maxFrameMs) * 100));
                     return (
                       <button
@@ -356,13 +371,15 @@ export function App() {
           {/* Captured Deliveries List */}
           <section className="flex flex-col overflow-hidden border-r border-slate-800 bg-[#090D16]">
             <div className="border-b border-slate-800 bg-[#111827] px-4 py-2.5 text-xs font-bold uppercase tracking-wider text-slate-300">
-              Captured Webhook Deliveries ({webhooks.length})
+              Sample Deliveries &amp; Dry Runs ({webhooks.length})
             </div>
             <div className="flex-1 space-y-2 overflow-y-auto p-3.5">
               {webhooks.map((wh) => {
                 const active = wh.id === selectedWh?.id;
                 const statusColor =
-                  wh.statusCode >= 500
+                  wh.statusCode === null
+                    ? 'bg-sky-500/20 text-sky-300'
+                    : wh.statusCode >= 500
                     ? 'bg-rose-500/20 text-rose-300'
                     : wh.statusCode >= 400
                       ? 'bg-amber-500/20 text-amber-300'
@@ -378,12 +395,12 @@ export function App() {
                   >
                     <div className="flex items-center justify-between font-mono text-[11px]">
                       <span className="rounded bg-slate-800 px-1.5 py-0.5 text-cyan-300">{wh.provider}</span>
-                      <span className={`rounded px-1.5 py-0.5 font-bold ${statusColor}`}>{wh.statusCode}</span>
+                      <span className={`rounded px-1.5 py-0.5 font-bold ${statusColor}`}>{wh.statusCode ?? 'NOT SENT'}</span>
                     </div>
                     <div className="mt-1.5 font-mono text-xs font-bold text-slate-100">{wh.eventType}</div>
                     <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-slate-400">
                       <span>{wh.path}</span>
-                      <span>{wh.latencyMs}ms · {wh.receivedAt}</span>
+                      <span>{wh.latencyMs === null ? '' : `${wh.latencyMs}ms · `}{wh.receivedAt}</span>
                     </div>
                   </button>
                 );
@@ -407,18 +424,18 @@ export function App() {
                     <div className="flex items-center gap-2 font-mono text-xs">
                       <span className="rounded bg-cyan-500/15 px-2 py-0.5 font-bold text-cyan-300">{selectedWh.method}</span>
                       <span className="text-slate-200">{selectedWh.path}</span>
-                      <span className={`rounded px-2 py-0.5 text-[10px] ${selectedWh.signatureValid ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}`}>
-                        {selectedWh.signatureValid ? 'HMAC VALID' : 'SIGNATURE MISMATCH'}
+                      <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300">
+                        {selectedWh.statusCode === null ? 'DRY RUN' : 'SAMPLE DATA'}
                       </span>
                     </div>
                     <div className="mt-1 font-mono text-sm font-bold text-slate-50">{selectedWh.eventType}</div>
                   </div>
                   <button
                     type="button"
-                    onClick={replayMutatedWebhook}
+                    onClick={addDryRun}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-cyan-400"
                   >
-                    <Send className="h-3.5 w-3.5" /> Mutate &amp; Replay
+                    <Send className="h-3.5 w-3.5" /> Mutate (Dry Run)
                   </button>
                 </div>
 
@@ -448,18 +465,19 @@ export function App() {
                 <div className="rounded-xl border border-slate-800 bg-[#090D16] p-3.5 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-bold uppercase tracking-wider text-emerald-300">
-                      Real WebCrypto HMAC-SHA256 Signer
+                      {selectedWh.provider} Signature (HMAC-SHA256)
                     </span>
                     <button
                       type="button"
+                      disabled={signature.headers.length === 0}
                       onClick={async () => {
                         try {
-                          await navigator.clipboard.writeText(generateCurlSnippet(selectedWh, editablePayload, liveHmacHex));
+                          await navigator.clipboard.writeText(generateCurlSnippet(selectedWh, editablePayload, signature.headers));
                           setCopiedCurl(true);
                           setTimeout(() => setCopiedCurl(false), 1600);
                         } catch {}
                       }}
-                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111827] px-2 py-0.5 font-mono text-[10px] text-sky-300 hover:border-sky-500"
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111827] px-2 py-0.5 font-mono text-[10px] text-sky-300 hover:border-sky-500 disabled:opacity-40"
                     >
                       {copiedCurl ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
                       Copy curl Replay
@@ -472,15 +490,15 @@ export function App() {
                       placeholder="Signing secret..."
                       className="rounded border border-slate-700 bg-[#111827] px-2.5 py-1.5 font-mono text-[11px] text-amber-200 focus:border-cyan-500 focus:outline-none"
                     />
-                    <div className="truncate rounded border border-slate-800 bg-[#111827] px-2.5 py-1.5 font-mono text-[11px] text-emerald-300">
-                      sha256={liveHmacHex || 'computing...'}
+                    <div data-testid="signature" className="break-all rounded border border-slate-800 bg-[#111827] px-2.5 py-1.5 font-mono text-[11px] text-emerald-300">
+                      {signature.error ? <span className="text-rose-300">{signature.error}</span> : signature.headers.map(([k, v]) => <div key={k}>{k}: {v}</div>)}
                     </div>
                   </div>
                 </div>
 
                 <div className="flex flex-1 flex-col rounded-xl border border-slate-800 bg-[#090D16] overflow-hidden">
                   <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/60 px-3.5 py-2 text-xs font-semibold text-slate-300">
-                    <span>Editable JSON Payload (mutate fields then click Replay)</span>
+                    <span>Editable JSON Payload (mutate fields then add a dry run or copy the curl command)</span>
                     <button
                       type="button"
                       onClick={() => setEditablePayload(selectedWh.payload)}
@@ -537,19 +555,33 @@ export function App() {
               </button>
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   const now = Math.floor(Date.now() / 1000);
-                  const h = { ...(jwtAudit.header ?? { typ: 'JWT' }), alg: 'RS256' };
-                  const p = { ...(jwtAudit.payload ?? { sub: 'usr_demo' }), iss: 'https://auth.aether.dev', aud: 'api.aether.dev', iat: now, exp: now + 3600 };
-                  setJwtRaw(`${encodeBase64UrlJson(h)}.${encodeBase64UrlJson(p)}.ReSignedDemoRS256`);
+                  const claims = { iss: 'https://auth.example.com', aud: 'api.example.com', ...(jwtAudit.payload ?? { sub: 'usr_demo' }), iat: now, exp: now + 3600 };
+                  try {
+                    const { jwt, publicJwk } = await signDemoRs256(jwtAudit.header ?? { typ: 'JWT' }, claims);
+                    setJwtPresetId('custom');
+                    setJwtRaw(jwt);
+                    setDemoKey(JSON.stringify(publicJwk));
+                    setCryptoError(null);
+                  } catch (err) {
+                    setCryptoError((err as Error).message);
+                  }
                 }}
                 className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-200 hover:bg-sky-500/25"
               >
-                <Sparkles className="h-3 w-3" /> Re-Sign RS256 (+1h)
+                <Sparkles className="h-3 w-3" /> Re-Sign RS256 (throwaway key, +1h)
               </button>
               <button
                 type="button"
-                onClick={async () => setPkce(await generatePkcePair())}
+                onClick={async () => {
+                  try {
+                    setPkce(await generatePkcePair());
+                    setCryptoError(null);
+                  } catch (err) {
+                    setCryptoError((err as Error).message);
+                  }
+                }}
                 className="inline-flex items-center gap-1 rounded border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[11px] text-violet-200 hover:bg-violet-500/25"
               >
                 Generate PKCE S256
@@ -647,6 +679,15 @@ export function App() {
                 </div>
               </div>
 
+              {cryptoError && <div className="rounded-xl border border-rose-500/50 bg-rose-500/10 p-3.5 text-xs text-rose-200">{cryptoError}</div>}
+
+              {demoKey && (
+                <div data-testid="demo-key" className="rounded-xl border border-sky-500/40 bg-sky-500/10 p-3.5 font-mono text-[11px]">
+                  <div className="font-bold text-sky-200">Public key of the last re-signed token (JWK; the private key was discarded)</div>
+                  <div className="mt-1 break-all text-slate-300">{demoKey}</div>
+                </div>
+              )}
+
               {pkce && (
                 <div className="rounded-xl border border-violet-500/40 bg-violet-500/10 p-3.5 font-mono text-[11px] space-y-1">
                   <div className="font-bold text-violet-200">OAuth2 PKCE Pair (WebCrypto SHA-256)</div>
@@ -659,6 +700,7 @@ export function App() {
                 <div className="text-xs font-bold uppercase tracking-wider text-slate-200">
                   Automated Security Checks ({jwtAudit.findings.length})
                 </div>
+                <p className="text-[11px] text-slate-400">These checks read the token; they do not verify its signature.</p>
                 {jwtAudit.findings.map((f) => (
                   <div
                     key={f.id}

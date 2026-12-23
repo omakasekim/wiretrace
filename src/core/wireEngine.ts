@@ -6,6 +6,8 @@ export interface SseFrame {
   parsedJson?: Record<string, unknown>;
   tokenChunk: string;
   deltaMs: number;
+  /** True when the stream gave no `: <n>ms` comment and deltaMs is a playback placeholder, not a measurement. */
+  syntheticTiming: boolean;
   cumulativeMs: number;
   malformed: boolean;
   errorReason?: string;
@@ -17,9 +19,13 @@ export interface SseParseResult {
   malformedCount: number;
   totalDurationMs: number;
   avgLatencyMs: number;
-  ttftMs: number;
+  /** Null when no frame carried a text token. */
+  ttftMs: number | null;
   p95LatencyMs: number;
-  tokensPerSec: number;
+  /** Frames with text per second over the whole stream (a frame can hold more or less than one model token). */
+  chunksPerSec: number;
+  /** Frames whose timing was not in the input. */
+  syntheticTimingCount: number;
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -27,12 +33,16 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : und
 
 /**
  * Pulls the text token out of a parsed SSE JSON payload. Supported shapes:
- * {"delta": "..."} (also OpenAI Responses), {"token"}, {"text"},
- * Anthropic Messages {"delta": {"text": "..."}}, and OpenAI Chat
+ * {"delta": "..."}, {"token"}, {"text"}, OpenAI Responses (only its text delta
+ * events: the ".done" events repeat the whole text, and tool arguments are not
+ * text), Anthropic Messages {"delta": {"text": "..."}}, and OpenAI Chat
  * {"choices": [{"delta": {"content": "..."}}]}. Only strings count.
  */
 function extractTokenChunk(parsed: unknown): string {
   if (!isObject(parsed)) return '';
+  if (typeof parsed.type === 'string' && parsed.type.startsWith('response.')) {
+    return /^response\.(output_text|refusal)\.delta$/.test(parsed.type) ? str(parsed.delta) ?? '' : '';
+  }
   const direct = str(parsed.delta) ?? str(parsed.token) ?? str(parsed.text);
   if (direct !== undefined) return direct;
   if (isObject(parsed.delta)) return str(parsed.delta.text) ?? '';
@@ -42,12 +52,27 @@ function extractTokenChunk(parsed: unknown): string {
   return '';
 }
 
-export function parseSseStream(raw: string): SseParseResult {
-  const blocks = raw
+function splitSseBlocks(raw: string): string[] {
+  return raw
+    .replace(/^\uFEFF/, '')
     .replace(/\r\n?/g, '\n')
     .split(/\n{2,}/)
     .map((b) => b.replace(/^\n+|\n+$/g, ''))
     .filter((b) => b.trim().length > 0);
+}
+
+/** Splits an SSE line at its first colon; only one space after it is dropped, the rest is payload. */
+function sseField(line: string): [string, string] {
+  const i = line.indexOf(':');
+  if (i < 0) return [line, ''];
+  const value = line.slice(i + 1);
+  return [line.slice(0, i), value.startsWith(' ') ? value.slice(1) : value];
+}
+
+const looksLikeJson = (data: string) => data.startsWith('{') || data.startsWith('[');
+
+export function parseSseStream(raw: string): SseParseResult {
+  const blocks = splitSseBlocks(raw);
 
   const frames: SseFrame[] = [];
   let cumulativeMs = 0;
@@ -61,35 +86,32 @@ export function parseSseStream(raw: string): SseParseResult {
     let id: string | undefined;
     const dataLines: string[] = [];
     let explicitMs: number | null = null;
-    let hasField = false;
+    let isEvent = false;
 
     for (const line of block.split('\n')) {
       if (line.startsWith(':')) {
-        const msMatch = /(\d+)\s*ms/.exec(line);
+        // The look-behind and the length limits keep this linear on hostile input.
+        const msMatch = /(?<![\d.])(\d{1,9}(?:\.\d{1,6})?)\s{0,8}ms\b/.exec(line);
         if (msMatch) explicitMs = Number(msMatch[1]);
         continue;
       }
-      hasField = true;
-      if (line.startsWith('event:')) event = line.slice(6).trim();
-      else if (line.startsWith('id:')) id = line.slice(3).trim();
-      else if (line.startsWith('data:')) {
-        // Per the SSE spec, only a single leading space after the colon is
-        // stripped; any other whitespace is part of the payload (token chunks
-        // such as "Hello " depend on it).
-        const value = line.slice(5);
-        dataLines.push(value.startsWith(' ') ? value.slice(1) : value);
-      }
+      const [field, value] = sseField(line);
+      if (field === 'event') event = value.trim();
+      else if (field === 'id') id = value.trim();
+      else if (field === 'data') dataLines.push(value);
+      if (field !== 'id' && field !== 'retry') isEvent = true;
     }
 
-    // A block of only comments is a keep-alive, not an event (browsers dispatch
-    // nothing for it); its timing annotation counts toward the next frame.
-    if (!hasField) {
+    // A block of only comments, id or retry is a keep-alive or a setting, not an
+    // event (browsers dispatch nothing for it); its timing annotation counts toward the next frame.
+    if (!isEvent) {
       carriedMs += explicitMs ?? 0;
       return;
     }
 
     const rawData = dataLines.join('\n');
     const trimmedData = rawData.trim();
+    const syntheticTiming = explicitMs === null;
     const deltaMs = (explicitMs ?? (idx === 0 ? 140 : 28 + ((idx * 37) % 95))) + carriedMs;
     carriedMs = 0;
     cumulativeMs += deltaMs;
@@ -101,7 +123,7 @@ export function parseSseStream(raw: string): SseParseResult {
 
     if (trimmedData === '[DONE]') {
       tokenChunk = '';
-    } else if (trimmedData.startsWith('{') || trimmedData.startsWith('[')) {
+    } else if (looksLikeJson(trimmedData)) {
       try {
         const parsed = JSON.parse(trimmedData) as Record<string, unknown>;
         parsedJson = parsed;
@@ -126,6 +148,7 @@ export function parseSseStream(raw: string): SseParseResult {
       parsedJson,
       tokenChunk,
       deltaMs,
+      syntheticTiming,
       cumulativeMs,
       malformed,
       errorReason,
@@ -135,13 +158,13 @@ export function parseSseStream(raw: string): SseParseResult {
   const malformedCount = frames.filter((f) => f.malformed).length;
   const avgLatencyMs = frames.length ? Math.round(cumulativeMs / frames.length) : 0;
   const firstTokenFrame = frames.find((f) => f.tokenChunk.length > 0);
-  const ttftMs = firstTokenFrame ? firstTokenFrame.cumulativeMs : frames[0]?.deltaMs ?? 0;
+  const ttftMs = firstTokenFrame ? firstTokenFrame.cumulativeMs : null;
   const sortedDeltas = frames.map((f) => f.deltaMs).sort((a, b) => a - b);
   // Nearest-rank percentile: the smallest value with at least 95% of samples <= it.
   const p95LatencyMs = sortedDeltas.length
     ? sortedDeltas[Math.max(0, Math.ceil(sortedDeltas.length * 0.95) - 1)]
     : 0;
-  const tokensPerSec = cumulativeMs > 0 ? Number(((frames.filter((f) => f.tokenChunk).length / cumulativeMs) * 1000).toFixed(1)) : 0;
+  const chunksPerSec = cumulativeMs > 0 ? Number(((frames.filter((f) => f.tokenChunk).length / cumulativeMs) * 1000).toFixed(1)) : 0;
 
   return {
     frames,
@@ -151,84 +174,153 @@ export function parseSseStream(raw: string): SseParseResult {
     avgLatencyMs,
     ttftMs,
     p95LatencyMs,
-    tokensPerSec,
+    chunksPerSec,
+    syntheticTimingCount: frames.filter((f) => f.syntheticTiming).length,
   };
 }
 
+/** Closes the strings, arrays and objects a cut-off JSON text left open; null when that does not make it valid. */
+function closeTruncatedJson(text: string): string | null {
+  const open: string[] = [];
+  let inString = false;
+  let escaped = false;
+  for (const ch of text) {
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') inString = true;
+    else if (ch === '{') open.push('}');
+    else if (ch === '[') open.push(']');
+    else if (ch === '}' || ch === ']') open.pop();
+  }
+  const closed = (escaped ? text.slice(0, -1) : text) + (inString ? '"' : '') + open.reverse().join('');
+  try {
+    JSON.parse(closed);
+    return closed;
+  } catch {
+    return null;
+  }
+}
+
+/** Repairs events whose JSON was cut off. Everything else, including JSON over several data lines, stays as it is. */
 export function autoRepairSseJson(raw: string): string {
   return raw
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((line) => {
-      if (!line.startsWith('data:')) return line;
-      const body = line.slice(5).trim();
-      if (!body.startsWith('{') || body === '[DONE]') return line;
+    .replace(/\r\n?/g, '\n')
+    .split(/(\n{2,})/)
+    .map((block) => {
+      const lines = block.split('\n');
+      const isData = (line: string) => sseField(line)[0] === 'data';
+      const data = lines.filter(isData).map((l) => sseField(l)[1]).join('\n').trim();
+      if (!looksLikeJson(data)) return block;
       try {
-        JSON.parse(body);
-        return line;
+        JSON.parse(data);
+        return block;
       } catch {
-        const openBraces = (body.match(/\{/g) ?? []).length;
-        const closeBraces = (body.match(/\}/g) ?? []).length;
-        const patched = openBraces > closeBraces ? `${body}${'}'.repeat(openBraces - closeBraces)}` : body;
-        try {
-          JSON.parse(patched);
-          return `data: ${patched}`;
-        } catch {
-          return line;
-        }
+        const repaired = closeTruncatedJson(data);
+        if (repaired === null) return block;
+        const first = lines.findIndex(isData);
+        const fixed = repaired.split('\n').map((l) => `data: ${l}`);
+        return lines.flatMap((l, i) => (i === first ? fixed : isData(l) ? [] : [l])).join('\n');
       }
     })
-    .join('\n');
+    .join('');
 }
+
+async function hmacSha256(key: Uint8Array, message: string): Promise<Uint8Array> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw new Error('WebCrypto is unavailable here (it needs https or localhost)');
+  }
+  // WebCrypto refuses an empty key. HMAC pads keys with zero bytes, so one zero byte is the same key.
+  const raw = new Uint8Array(key.length ? key : [0]);
+  const cryptoKey = await crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', cryptoKey, new TextEncoder().encode(message)));
+}
+
+const toHex = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary);
+}
+
+const toBase64Url = (bytes: Uint8Array) => toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 
 export async function computeHmacSha256Hex(secret: string, payload: string): Promise<string> {
-  if (typeof crypto !== 'undefined' && crypto.subtle) {
-    const enc = new TextEncoder();
-    const key = await crypto.subtle.importKey(
-      'raw',
-      enc.encode(secret),
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['sign'],
-    );
-    const sig = await crypto.subtle.sign('HMAC', key, enc.encode(payload));
-    return Array.from(new Uint8Array(sig))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
+  return toHex(await hmacSha256(new TextEncoder().encode(secret), payload));
+}
+
+export type SignatureHeader = [name: string, value: string];
+
+/** Signs a payload the way the provider does, so the receiver's own verification accepts the replay. */
+export async function signWebhook(
+  provider: WebhookEvent['provider'],
+  secret: string,
+  payload: string,
+  nowSec = Math.floor(Date.now() / 1000),
+  messageId = `msg_wiretrace_${nowSec}`,
+): Promise<SignatureHeader[]> {
+  if (provider === 'GitHub') return [['X-Hub-Signature-256', `sha256=${await computeHmacSha256Hex(secret, payload)}`]];
+  if (provider === 'Stripe') return [['Stripe-Signature', `t=${nowSec},v1=${await computeHmacSha256Hex(secret, `${nowSec}.${payload}`)}`]];
+  // Clerk delivers through Svix, whose secrets are base64 after the "whsec_" prefix.
+  let key: Uint8Array;
+  try {
+    key = Uint8Array.from(atob(secret.replace(/^whsec_/, '')), (c) => c.charCodeAt(0));
+  } catch {
+    throw new Error('A Clerk (Svix) signing secret is "whsec_" followed by base64');
   }
-  return 'hmac_unavailable_in_env';
-}
-
-export function generateCurlSnippet(wh: WebhookEvent, payload: string, hmacHex: string): string {
-  const escaped = payload.replace(/'/g, "'\\''");
   return [
-    `curl -X ${wh.method} "http://localhost:3000${wh.path}" \\`,
-    `  -H "Content-Type: application/json" \\`,
-    `  -H "X-Wiretrace-Signature: sha256=${hmacHex}" \\`,
-    `  -d '${escaped}'`,
-  ].join('\n');
+    ['svix-id', messageId],
+    ['svix-timestamp', String(nowSec)],
+    ['svix-signature', `v1,${toBase64(await hmacSha256(key, `${messageId}.${nowSec}.${payload}`))}`],
+  ];
 }
 
+const shellQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+
+/** `signature` is either a list of provider headers or a bare hex digest for the generic X-Wiretrace-Signature header. */
+export function generateCurlSnippet(wh: WebhookEvent, payload: string, signature: string | SignatureHeader[]): string {
+  const headers = typeof signature === 'string' ? [['X-Wiretrace-Signature', `sha256=${signature}`]] : signature;
+  const query = new URLSearchParams(wh.query).toString();
+  return [
+    `curl -X ${wh.method} ${shellQuote(`http://localhost:3000${wh.path}${query ? `?${query}` : ''}`)}`,
+    `  -H 'Content-Type: application/json'`,
+    ...headers.map(([k, v]) => `  -H ${shellQuote(`${k}: ${v}`)}`),
+    // Not -d: that would read a local file when the payload starts with "@".
+    `  --data-raw ${shellQuote(payload)}`,
+  ].join(' \\\n');
+}
+
+/** Adds HttpOnly, Secure and SameSite. Name, value, Path, Domain and lifetime stay as they are. */
 export function hardenSetCookieHeader(raw: string): string {
-  const base = raw.split(';')[0]?.trim() || 'session_id=token';
-  return `${base}; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Strict`;
+  const parts = raw.split(';').map((s) => s.trim());
+  if (!parts[0]) return '';
+  const attrName = (part: string) => part.split('=')[0].trim().toLowerCase();
+  const strict = parts.slice(1).filter((p) => attrName(p) === 'samesite').pop()?.split('=')[1]?.trim().toLowerCase();
+  const kept = parts.filter((p, i) => i === 0 || (p && !['httponly', 'secure', 'samesite'].includes(attrName(p))));
+  return [...kept, 'HttpOnly', 'Secure', `SameSite=${strict === 'lax' ? 'Lax' : 'Strict'}`].join('; ');
+}
+
+/** Signs header and claims with a throwaway RSA key, so the token really verifies against the returned public key. */
+export async function signDemoRs256(
+  header: Record<string, unknown>,
+  claims: Record<string, unknown>,
+): Promise<{ jwt: string; publicJwk: { kty?: string; n?: string; e?: string } }> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) throw new Error('WebCrypto is unavailable here (it needs https or localhost)');
+  const algorithm = { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' };
+  const pair = await crypto.subtle.generateKey(algorithm, true, ['sign', 'verify']);
+  const input = `${encodeBase64UrlJson({ ...header, alg: 'RS256', kid: 'wiretrace-throwaway' })}.${encodeBase64UrlJson(claims)}`;
+  const signature = await crypto.subtle.sign(algorithm.name, pair.privateKey, new TextEncoder().encode(input));
+  const { kty, n, e } = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  return { jwt: `${input}.${toBase64Url(new Uint8Array(signature))}`, publicJwk: { kty, n, e } };
 }
 
 export async function generatePkcePair(): Promise<{ verifier: string; challenge: string }> {
-  const bytes = new Uint8Array(32);
-  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 19 + 7) & 255;
-  }
-  const toB64Url = (arr: Uint8Array) =>
-    btoa(String.fromCharCode(...arr)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-  const verifier = toB64Url(bytes);
-  if (typeof crypto !== 'undefined' && crypto.subtle) {
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
-    return { verifier, challenge: toB64Url(new Uint8Array(digest)) };
-  }
-  return { verifier, challenge: verifier.slice(0, 43) };
+  if (typeof crypto === 'undefined' || !crypto.subtle) throw new Error('WebCrypto is unavailable here (it needs https or localhost)');
+  const verifier = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return { verifier, challenge: toBase64Url(new Uint8Array(digest)) };
 }
 
 export const SSE_PRESETS = [
@@ -307,9 +399,9 @@ export interface WebhookEvent {
   method: 'POST';
   path: string;
   receivedAt: string;
-  statusCode: number;
-  latencyMs: number;
-  signatureValid: boolean;
+  /** Null for a dry run: nothing was sent, so there is no response. */
+  statusCode: number | null;
+  latencyMs: number | null;
   headers: Record<string, string>;
   query: Record<string, string>;
   payload: string;
@@ -325,7 +417,6 @@ export const DEMO_WEBHOOKS: WebhookEvent[] = [
     receivedAt: '19:42:11.204',
     statusCode: 200,
     latencyMs: 48,
-    signatureValid: true,
     headers: {
       'content-type': 'application/json',
       'stripe-signature': 't=1764067331,v1=9f4a8e21bc77d001e3a812...',
@@ -351,7 +442,6 @@ export const DEMO_WEBHOOKS: WebhookEvent[] = [
     receivedAt: '19:44:05.812',
     statusCode: 500,
     latencyMs: 312,
-    signatureValid: true,
     headers: {
       'content-type': 'application/json',
       'x-github-event': 'workflow_run',
@@ -376,7 +466,6 @@ export const DEMO_WEBHOOKS: WebhookEvent[] = [
     receivedAt: '19:46:19.044',
     statusCode: 401,
     latencyMs: 19,
-    signatureValid: false,
     headers: {
       'content-type': 'application/json',
       'svix-id': 'msg_2p91aZ',
@@ -447,9 +536,9 @@ export interface JwtAuditResult {
   score: number;
 }
 
-// Registered JWS asymmetric algorithms (RFC 7518, 8037, 8812, 9864), lower-cased.
+// Registered JWS asymmetric algorithms (RFC 7518, 8037, 8812, 9864), case-sensitive as RFC 7515 says.
 const ASYMMETRIC_JWS_ALGS = new Set([
-  'rs256', 'rs384', 'rs512', 'ps256', 'ps384', 'ps512', 'es256', 'es384', 'es512', 'es256k', 'eddsa', 'ed25519', 'ed448',
+  'RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512', 'ES256K', 'EdDSA', 'Ed25519', 'Ed448',
 ]);
 
 function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
@@ -468,10 +557,7 @@ function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
 }
 
 export function encodeBase64UrlJson(obj: Record<string, unknown>): string {
-  const bytes = new TextEncoder().encode(JSON.stringify(obj));
-  let binary = '';
-  for (const b of bytes) binary += String.fromCharCode(b);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  return toBase64Url(new TextEncoder().encode(JSON.stringify(obj)));
 }
 
 export function inspectJwtAndCookie(jwtRaw: string, setCookieRaw: string, nowSec = Math.floor(Date.now() / 1000)): JwtAuditResult {
@@ -488,35 +574,48 @@ export function inspectJwtAndCookie(jwtRaw: string, setCookieRaw: string, nowSec
     const alg = rawAlg.toLowerCase();
     if (!alg || alg === 'none') {
       findings.push({ id: 'alg', severity: 'critical', rule: 'Algorithm Verification', detail: 'Unsigned JWT ("alg": "none") allows trivial token forgery.' });
-    } else if (/^hs(256|384|512)$/.test(alg)) {
+    } else if (/^HS(256|384|512)$/.test(rawAlg)) {
       findings.push({ id: 'alg', severity: 'warning', rule: 'Symmetric Algorithm', detail: `${rawAlg} shares a symmetric secret; prefer RS256/ES256/EdDSA for multi-service verification.` });
-    } else if (!ASYMMETRIC_JWS_ALGS.has(alg)) {
-      findings.push({ id: 'alg', severity: 'warning', rule: 'Unrecognized Algorithm', detail: `"${rawAlg}" is not a registered JWS signing algorithm; verifiers should reject it.` });
+    } else if (!ASYMMETRIC_JWS_ALGS.has(rawAlg)) {
+      findings.push({ id: 'alg', severity: 'warning', rule: 'Unrecognized Algorithm', detail: `"${rawAlg}" is not a registered JWS signing algorithm (names are case-sensitive); verifiers should reject it.` });
     } else {
       findings.push({ id: 'alg', severity: 'pass', rule: 'Asymmetric Signature', detail: `Strong asymmetric algorithm "${header.alg}" configured.` });
     }
 
-    if (typeof payload.exp !== 'number') {
+    if (alg && alg !== 'none' && !parts[2]) {
+      findings.push({ id: 'sig', severity: 'critical', rule: 'Missing Signature', detail: `The header says ${rawAlg}, but the signature segment is empty; a verifier must reject this token.` });
+    }
+
+    if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) {
       findings.push({ id: 'exp', severity: 'critical', rule: 'Missing Expiration', detail: 'JWT has no "exp" claim — stolen tokens remain valid indefinitely.' });
-    } else if (payload.exp < nowSec) {
-      findings.push({ id: 'exp', severity: 'critical', rule: 'Expired Token', detail: `Token expired ${Math.round((nowSec - payload.exp) / 60)} minute(s) ago.` });
+    } else if (payload.exp <= nowSec) {
+      findings.push({ id: 'exp', severity: 'critical', rule: 'Expired Token', detail: `Token expired ${formatDurationSec(nowSec - payload.exp)} ago.` });
+    } else if (payload.exp > 1e11) {
+      findings.push({ id: 'exp', severity: 'critical', rule: 'Expiration In Milliseconds', detail: '"exp" is thousands of years away: it looks like milliseconds, but the claim is in seconds, so the token practically never expires.' });
     } else {
-      findings.push({ id: 'exp', severity: 'pass', rule: 'Active Expiration Window', detail: `Token expires in ${Math.max(1, Math.round((payload.exp - nowSec) / 60))} minute(s).` });
+      findings.push({ id: 'exp', severity: 'pass', rule: 'Active Expiration Window', detail: `Token expires in ${formatDurationSec(payload.exp - nowSec)}.` });
+    }
+
+    if (typeof payload.nbf === 'number' && payload.nbf > nowSec) {
+      findings.push({ id: 'nbf', severity: 'warning', rule: 'Not Valid Yet', detail: `"nbf" lies ${formatDurationSec(payload.nbf - nowSec)} ahead; verifiers reject the token until then.` });
     }
 
     if (!payload.aud || !payload.iss) {
       findings.push({ id: 'claims', severity: 'warning', rule: 'Issuer / Audience Claims', detail: 'Recommend setting both "iss" and "aud" to block cross-service replay.' });
     } else {
-      findings.push({ id: 'claims', severity: 'pass', rule: 'Scoped Claims', detail: `Scoped to iss="${payload.iss}" and aud="${payload.aud}".` });
+      findings.push({ id: 'claims', severity: 'pass', rule: 'Scoped Claims', detail: `Scoped to iss=${JSON.stringify(payload.iss)} and aud=${JSON.stringify(payload.aud)}.` });
     }
   }
 
   // Parse Set-Cookie directives
-  const cookieAttrs: Record<string, string | boolean> = {};
+  const cookieAttrs: Record<string, string | boolean> = Object.create(null);
   const cookieParts = setCookieRaw.split(';').map((s) => s.trim()).filter(Boolean);
   for (let i = 1; i < cookieParts.length; i++) {
-    const [k, v] = cookieParts[i].split('=');
-    cookieAttrs[k.trim().toLowerCase()] = v !== undefined ? v.trim() : true;
+    const eq = cookieParts[i].indexOf('=');
+    const name = (eq < 0 ? cookieParts[i] : cookieParts[i].slice(0, eq)).trim().toLowerCase();
+    // HttpOnly and Secure count whenever they are present, whatever value follows.
+    const isFlag = name === 'httponly' || name === 'secure';
+    cookieAttrs[name] = eq < 0 || isFlag ? true : cookieParts[i].slice(eq + 1).trim();
   }
 
   if (setCookieRaw.trim()) {
@@ -537,14 +636,25 @@ export function inspectJwtAndCookie(jwtRaw: string, setCookieRaw: string, nowSec
       findings.push({ id: 'samesite', severity: 'warning', rule: 'Cookie SameSite', detail: 'Explicitly set SameSite=Lax or Strict to harden against CSRF.' });
     } else if (sameSite === 'none' && !cookieAttrs.secure) {
       findings.push({ id: 'samesite', severity: 'critical', rule: 'SameSite=None Without Secure', detail: 'Browsers reject SameSite=None cookies unless Secure is also present.' });
+    } else if (sameSite === 'none') {
+      findings.push({ id: 'samesite', severity: 'warning', rule: 'Cookie SameSite', detail: 'SameSite=None sends the cookie on cross-site requests; use it only with separate CSRF protection.' });
+    } else if (sameSite !== 'lax' && sameSite !== 'strict') {
+      findings.push({ id: 'samesite', severity: 'warning', rule: 'Cookie SameSite', detail: `"${cookieAttrs.samesite}" is not a SameSite value; browsers ignore it. Use Lax or Strict.` });
     } else {
       findings.push({ id: 'samesite', severity: 'pass', rule: 'Cookie SameSite', detail: `SameSite=${cookieAttrs.samesite} configured.` });
+    }
+
+    const cookieName = cookieParts[0]?.split('=')[0].trim().toLowerCase() ?? '';
+    if (cookieName.startsWith('__host-') && (!cookieAttrs.secure || cookieAttrs.path !== '/' || 'domain' in cookieAttrs)) {
+      findings.push({ id: 'prefix', severity: 'critical', rule: 'Cookie Name Prefix', detail: 'Browsers reject a __Host- cookie unless it has Secure, Path=/ and no Domain.' });
+    } else if (cookieName.startsWith('__secure-') && !cookieAttrs.secure) {
+      findings.push({ id: 'prefix', severity: 'critical', rule: 'Cookie Name Prefix', detail: 'Browsers reject a __Secure- cookie without Secure.' });
     }
   }
 
   const rawIat = typeof payload?.iat === 'number' && Number.isFinite(payload.iat) ? payload.iat : undefined;
   const exp = typeof payload?.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp : undefined;
-  const isExpired = typeof exp === 'number' ? exp < nowSec : false;
+  const isExpired = typeof exp === 'number' ? exp <= nowSec : false;
   // Without a usable iat the share of the lifetime used is unknown: report only the time left from exp.
   const windowKnown = rawIat !== undefined && exp !== undefined && exp > rawIat;
   const lifecycle: JwtLifecycle =
