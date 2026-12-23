@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 - 2026-12-24
 
 ### Fixed
 - Webhook replay invented its result: it showed "HTTP 200" with a random latency and "HMAC VALID" although nothing was sent or checked. It is now a dry run marked "NOT SENT", and the samples are marked as sample data.
