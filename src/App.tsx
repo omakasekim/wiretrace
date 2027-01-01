@@ -20,9 +20,9 @@ import {
 import {
   autoRepairSseJson,
   buildJwtPresets,
+  buildReplay,
   DEMO_WEBHOOKS,
   encodeBase64UrlJson,
-  generateCurlSnippet,
   generatePkcePair,
   signDemoRs256,
   signWebhook,
@@ -96,7 +96,16 @@ export function App() {
     };
   }, [hmacSecret, editablePayload, selectedWh]);
 
-  const jwtAudit = useMemo(() => inspectJwtAndCookie(jwtRaw, cookieRaw), [jwtRaw, cookieRaw]);
+  // The token goes on ageing while the page is open.
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    if (mode !== 'jwt') return;
+    const tick = () => setNowSec(Math.floor(Date.now() / 1000));
+    tick();
+    const t = setInterval(tick, 5000);
+    return () => clearInterval(t);
+  }, [mode]);
+  const jwtAudit = useMemo(() => inspectJwtAndCookie(jwtRaw, cookieRaw, nowSec), [jwtRaw, cookieRaw, nowSec]);
   const lifecycleText = describeJwtLifecycle(jwtAudit.lifecycle);
 
   const selectWebhook = (wh: WebhookEvent) => {
@@ -119,7 +128,7 @@ export function App() {
       statusCode: null,
       latencyMs: null,
       headers: {
-        'content-type': 'application/json',
+        ...selectedWh.headers,
         ...Object.fromEntries(signature.headers.map(([k, v]) => [k.toLowerCase(), v])),
       },
       payload: editablePayload,
@@ -343,7 +352,7 @@ export function App() {
                         </div>
                         {f.malformed ? (
                           <div className="mt-1 text-[11px] font-semibold text-rose-300">
-                            Malformed JSON chunk: {f.errorReason}
+                            Malformed: {f.errorReason}
                           </div>
                         ) : (
                           <div className="mt-1 truncate font-mono text-[10px] text-slate-400">{f.rawData}</div>
@@ -472,7 +481,9 @@ export function App() {
                       disabled={signature.headers.length === 0}
                       onClick={async () => {
                         try {
-                          await navigator.clipboard.writeText(generateCurlSnippet(selectedWh, editablePayload, signature.headers));
+                          const { headers, curl } = await buildReplay(selectedWh, hmacSecret, editablePayload);
+                          setSignature({ headers });
+                          await navigator.clipboard.writeText(curl);
                           setCopiedCurl(true);
                           setTimeout(() => setCopiedCurl(false), 1600);
                         } catch {}

@@ -35,8 +35,10 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : und
  * Pulls the text token out of a parsed SSE JSON payload. Supported shapes:
  * {"delta": "..."}, {"token"}, {"text"}, OpenAI Responses (only its text delta
  * events: the ".done" events repeat the whole text, and tool arguments are not
- * text), Anthropic Messages {"delta": {"text": "..."}}, and OpenAI Chat
- * {"choices": [{"delta": {"content": "..."}}]}. Only strings count.
+ * text), Anthropic Messages {"delta": {"text": "..."}}, OpenAI Chat
+ * {"choices": [{"delta": {"content": "..."}}]}, the older completions
+ * {"choices": [{"text": "..."}]}, and Gemini {"candidates": [{"content": {"parts": [{"text": "..."}]}}]}
+ * without its thought summaries. Of several answers only the first is read. Only strings count.
  */
 function extractTokenChunk(parsed: unknown): string {
   if (!isObject(parsed)) return '';
@@ -46,10 +48,18 @@ function extractTokenChunk(parsed: unknown): string {
   const direct = str(parsed.delta) ?? str(parsed.token) ?? str(parsed.text);
   if (direct !== undefined) return direct;
   if (isObject(parsed.delta)) return str(parsed.delta.text) ?? '';
-  if (Array.isArray(parsed.choices) && isObject(parsed.choices[0]) && isObject(parsed.choices[0].delta)) {
-    return str(parsed.choices[0].delta.content) ?? '';
+  const choice = firstAnswer(parsed.choices);
+  if (choice) return (isObject(choice.delta) ? str(choice.delta.content) : str(choice.text)) ?? '';
+  const content = firstAnswer(parsed.candidates)?.content;
+  if (isObject(content) && Array.isArray(content.parts)) {
+    return content.parts.map((p) => (isObject(p) && p.thought !== true ? str(p.text) ?? '' : '')).join('');
   }
   return '';
+}
+
+/** With n > 1 the answers arrive interleaved, each marked with its index. */
+function firstAnswer(list: unknown): Record<string, unknown> | undefined {
+  return Array.isArray(list) ? list.filter(isObject).find((c) => c.index === undefined || c.index === 0) : undefined;
 }
 
 function splitSseBlocks(raw: string): string[] {
@@ -99,11 +109,11 @@ export function parseSseStream(raw: string): SseParseResult {
       if (field === 'event') event = value.trim();
       else if (field === 'id') id = value.trim();
       else if (field === 'data') dataLines.push(value);
-      if (field !== 'id' && field !== 'retry') isEvent = true;
+      if (field === 'event' || field === 'data') isEvent = true;
     }
 
-    // A block of only comments, id or retry is a keep-alive or a setting, not an
-    // event (browsers dispatch nothing for it); its timing annotation counts toward the next frame.
+    // A block of only comments, id, retry or unknown fields (a pasted HTTP response head) is
+    // not an event: browsers dispatch nothing for it. Its timing annotation counts toward the next frame.
     if (!isEvent) {
       carriedMs += explicitMs ?? 0;
       return;
@@ -114,7 +124,8 @@ export function parseSseStream(raw: string): SseParseResult {
     const syntheticTiming = explicitMs === null;
     const deltaMs = (explicitMs ?? (idx === 0 ? 140 : 28 + ((idx * 37) % 95))) + carriedMs;
     carriedMs = 0;
-    cumulativeMs += deltaMs;
+    // Sums of decimal timings carry float noise: 0.1 + 0.2.
+    cumulativeMs = Number((cumulativeMs + deltaMs).toFixed(6));
 
     let malformed = false;
     let errorReason: string | undefined;
@@ -132,9 +143,9 @@ export function parseSseStream(raw: string): SseParseResult {
         malformed = true;
         errorReason = err instanceof Error ? err.message : 'Invalid JSON chunk';
       }
-    } else if (trimmedData.length === 0) {
+    } else if (dataLines.length === 0) {
       malformed = true;
-      errorReason = 'Empty SSE data payload';
+      errorReason = 'no "data" line, so browsers dispatch no event';
     } else {
       tokenChunk = rawData;
     }
@@ -142,7 +153,7 @@ export function parseSseStream(raw: string): SseParseResult {
     assembledText += tokenChunk;
     frames.push({
       index: idx,
-      event,
+      event: event || 'message',
       id,
       rawData,
       parsedJson,
@@ -179,28 +190,56 @@ export function parseSseStream(raw: string): SseParseResult {
   };
 }
 
-/** Closes the strings, arrays and objects a cut-off JSON text left open; null when that does not make it valid. */
+const parses = (text: string) => {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+// What may be left of an array item or member that was cut off: a key, a key without its value, half a number or word.
+const CUT_VALUE = String.raw`(?:-?[\d.eE+-]*|t|tr|tru|true|f|fa|fal|fals|false|n|nu|nul|null)`;
+const CUT_ITEM_RE = new RegExp(String.raw`^,?\s*(?:${CUT_VALUE}|"(?:[^"\\]+|\\.)*(?:"\s*(?::\s*${CUT_VALUE})?)?)$`, 's');
+
+/**
+ * Closes the strings, arrays and objects a cut-off JSON text left open. An item
+ * that was cut before its value is complete is dropped. Null when the text is
+ * broken in another way.
+ */
 function closeTruncatedJson(text: string): string | null {
   const open: string[] = [];
   let inString = false;
   let escaped = false;
-  for (const ch of text) {
+  // The last place where the text can end between two items. Every bracket moves it, so what is open there is open at the end too.
+  let cut = 0;
+  // Where a \uXXXX that was cut off starts.
+  let escapeStart = text.length;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
     if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
+      if (escaped) {
+        escaped = false;
+        if (ch === 'u' && i > text.length - 5) escapeStart = i - 1;
+      } else if (ch === '\\') escaped = true;
       else if (ch === '"') inString = false;
     } else if (ch === '"') inString = true;
-    else if (ch === '{') open.push('}');
-    else if (ch === '[') open.push(']');
-    else if (ch === '}' || ch === ']') open.pop();
+    else if (ch === '{' || ch === '[') {
+      open.push(ch === '{' ? '}' : ']');
+      cut = i + 1;
+    } else if (ch === ',') cut = i;
+    else if (ch === '}' || ch === ']') {
+      open.pop();
+      cut = i + 1;
+    }
   }
-  const closed = (escaped ? text.slice(0, -1) : text) + (inString ? '"' : '') + open.reverse().join('');
-  try {
-    JSON.parse(closed);
-    return closed;
-  } catch {
-    return null;
-  }
+  if (open.length === 0) return null;
+  const closers = open.reverse().join('');
+  const body = inString ? `${text.slice(0, escaped ? -1 : escapeStart)}"` : text;
+  if (parses(body + closers)) return body + closers;
+  const shorter = text.slice(0, cut) + closers;
+  return CUT_ITEM_RE.test(text.slice(cut)) && parses(shorter) ? shorter : null;
 }
 
 /** Repairs events whose JSON was cut off. Everything else, including JSON over several data lines, stays as it is. */
@@ -283,23 +322,41 @@ const shellQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
 export function generateCurlSnippet(wh: WebhookEvent, payload: string, signature: string | SignatureHeader[]): string {
   const headers = typeof signature === 'string' ? [['X-Wiretrace-Signature', `sha256=${signature}`]] : signature;
   const query = new URLSearchParams(wh.query).toString();
+  // Receivers also read the provider's other headers, such as X-GitHub-Event. Its old signature must not go along.
+  const signed = new Set(['content-type', 'stripe-signature', 'x-hub-signature-256', 'x-hub-signature', 'svix-id', 'svix-timestamp', 'svix-signature', ...headers.map(([k]) => k.toLowerCase())]);
+  const others = Object.entries(wh.headers).filter(([k]) => !signed.has(k.toLowerCase()));
   return [
     `curl -X ${wh.method} ${shellQuote(`http://localhost:3000${wh.path}${query ? `?${query}` : ''}`)}`,
     `  -H 'Content-Type: application/json'`,
-    ...headers.map(([k, v]) => `  -H ${shellQuote(`${k}: ${v}`)}`),
+    ...[...others, ...headers].map(([k, v]) => `  -H ${shellQuote(`${k}: ${v}`)}`),
     // Not -d: that would read a local file when the payload starts with "@".
     `  --data-raw ${shellQuote(payload)}`,
   ].join(' \\\n');
 }
 
-/** Adds HttpOnly, Secure and SameSite. Name, value, Path, Domain and lifetime stay as they are. */
+/** Signs the payload now and gives the command that delivers it: Stripe and Svix refuse a signature older than five minutes. */
+export async function buildReplay(wh: WebhookEvent, secret: string, payload: string, nowSec?: number): Promise<{ headers: SignatureHeader[]; curl: string }> {
+  const headers = await signWebhook(wh.provider, secret, payload, nowSec);
+  return { headers, curl: generateCurlSnippet(wh, payload, headers) };
+}
+
+/** The value of a pasted header line: "Set-Cookie: a=b" and "Authorization: Bearer x" are often copied whole. */
+const cookieText = (raw: string) => raw.replace(/^\s*set-cookie\s*:/i, '');
+const tokenText = (raw: string) => raw.trim().replace(/^(?:authorization\s*:\s*)?bearer\s+/i, '');
+
+/**
+ * Adds HttpOnly, Secure and SameSite. Name, value, Path, Domain and lifetime stay as they are,
+ * except that a __Host- cookie gets Path=/ and no Domain: browsers refuse it otherwise.
+ */
 export function hardenSetCookieHeader(raw: string): string {
-  const parts = raw.split(';').map((s) => s.trim());
+  const parts = cookieText(raw).split(';').map((s) => s.trim());
   if (!parts[0]) return '';
+  const hostOnly = parts[0].toLowerCase().startsWith('__host-');
   const attrName = (part: string) => part.split('=')[0].trim().toLowerCase();
   const strict = parts.slice(1).filter((p) => attrName(p) === 'samesite').pop()?.split('=')[1]?.trim().toLowerCase();
-  const kept = parts.filter((p, i) => i === 0 || (p && !['httponly', 'secure', 'samesite'].includes(attrName(p))));
-  return [...kept, 'HttpOnly', 'Secure', `SameSite=${strict === 'lax' ? 'Lax' : 'Strict'}`].join('; ');
+  const replaced = ['httponly', 'secure', 'samesite', ...(hostOnly ? ['path', 'domain'] : [])];
+  const kept = parts.filter((p, i) => i === 0 || (p && !replaced.includes(attrName(p))));
+  return [...kept, ...(hostOnly ? ['Path=/'] : []), 'HttpOnly', 'Secure', `SameSite=${strict === 'lax' ? 'Lax' : 'Strict'}`].join('; ');
 }
 
 /** Signs header and claims with a throwaway RSA key, so the token really verifies against the returned public key. */
@@ -445,6 +502,7 @@ export const DEMO_WEBHOOKS: WebhookEvent[] = [
     headers: {
       'content-type': 'application/json',
       'x-github-event': 'workflow_run',
+      'x-github-delivery': '5d6c1a52-9f0b-4b1e-8c55-2e7a40d1f3b6',
       'x-hub-signature-256': 'sha256=4b88210af92c11ee7a...',
     },
     query: { repo: 'diffcanvas' },
@@ -526,6 +584,7 @@ export interface JwtAuditResult {
   validFormat: boolean;
   header: Record<string, unknown> | null;
   payload: Record<string, unknown> | null;
+  /** Only the start of the signature: with all of it, an exported report would hold a usable token. */
   signaturePreview: string;
   issuedAt?: number;
   expiresAt?: number;
@@ -561,13 +620,16 @@ export function encodeBase64UrlJson(obj: Record<string, unknown>): string {
 }
 
 export function inspectJwtAndCookie(jwtRaw: string, setCookieRaw: string, nowSec = Math.floor(Date.now() / 1000)): JwtAuditResult {
-  const parts = jwtRaw.trim().split('.');
+  const parts = tokenText(jwtRaw).split('.');
+  const signature = parts.length === 3 ? parts[2] : '';
   const validFormat = parts.length === 3;
   const header = validFormat ? decodeBase64UrlJson(parts[0]) : null;
   const payload = validFormat ? decodeBase64UrlJson(parts[1]) : null;
   const findings: SecurityFinding[] = [];
 
-  if (!validFormat || !header || !payload) {
+  if (parts.length === 5 && decodeBase64UrlJson(parts[0])?.enc) {
+    findings.push({ id: 'fmt', severity: 'warning', rule: 'Encrypted Token', detail: 'This is an encrypted token (JWE, 5 parts). Its claims cannot be read without the key, so they are not checked.' });
+  } else if (!validFormat || !header || !payload) {
     findings.push({ id: 'fmt', severity: 'critical', rule: 'JWT Structure', detail: 'Token does not contain valid 3-part base64url JWT segments.' });
   } else {
     const rawAlg = typeof header.alg === 'string' ? header.alg.trim() : '';
@@ -586,7 +648,13 @@ export function inspectJwtAndCookie(jwtRaw: string, setCookieRaw: string, nowSec
       findings.push({ id: 'sig', severity: 'critical', rule: 'Missing Signature', detail: `The header says ${rawAlg}, but the signature segment is empty; a verifier must reject this token.` });
     }
 
-    if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) {
+    if (parts.some((p) => /[^\w\s-]/.test(p))) {
+      findings.push({ id: 'enc', severity: 'critical', rule: 'Base64url Encoding', detail: 'A segment holds characters outside base64url (such as "+", "/" or "="); verifiers reject this token.' });
+    }
+
+    if (payload.exp !== undefined && typeof payload.exp !== 'number') {
+      findings.push({ id: 'exp', severity: 'critical', rule: 'Expiration Not A Number', detail: `"exp" is ${JSON.stringify(payload.exp)?.slice(0, 40)}, but it must be a number of seconds. Some verifiers reject the token, others ignore the claim, and the token then never expires.` });
+    } else if (payload.exp === undefined || !Number.isFinite(payload.exp)) {
       findings.push({ id: 'exp', severity: 'critical', rule: 'Missing Expiration', detail: 'JWT has no "exp" claim — stolen tokens remain valid indefinitely.' });
     } else if (payload.exp <= nowSec) {
       findings.push({ id: 'exp', severity: 'critical', rule: 'Expired Token', detail: `Token expired ${formatDurationSec(nowSec - payload.exp)} ago.` });
@@ -609,7 +677,7 @@ export function inspectJwtAndCookie(jwtRaw: string, setCookieRaw: string, nowSec
 
   // Parse Set-Cookie directives
   const cookieAttrs: Record<string, string | boolean> = Object.create(null);
-  const cookieParts = setCookieRaw.split(';').map((s) => s.trim()).filter(Boolean);
+  const cookieParts = cookieText(setCookieRaw).split(';').map((s) => s.trim()).filter(Boolean);
   for (let i = 1; i < cookieParts.length; i++) {
     const eq = cookieParts[i].indexOf('=');
     const name = (eq < 0 ? cookieParts[i] : cookieParts[i].slice(0, eq)).trim().toLowerCase();
@@ -618,7 +686,7 @@ export function inspectJwtAndCookie(jwtRaw: string, setCookieRaw: string, nowSec
     cookieAttrs[name] = eq < 0 || isFlag ? true : cookieParts[i].slice(eq + 1).trim();
   }
 
-  if (setCookieRaw.trim()) {
+  if (cookieText(setCookieRaw).trim()) {
     if (!cookieAttrs.httponly) {
       findings.push({ id: 'httponly', severity: 'critical', rule: 'Cookie HttpOnly', detail: 'Missing HttpOnly flag exposes session cookie to XSS document.cookie theft.' });
     } else {
@@ -674,7 +742,7 @@ export function inspectJwtAndCookie(jwtRaw: string, setCookieRaw: string, nowSec
     validFormat,
     header,
     payload,
-    signaturePreview: parts[2] ?? '',
+    signaturePreview: signature.length > 12 ? `${signature.slice(0, 8)}…` : signature && '…',
     issuedAt: iat,
     expiresAt: exp,
     isExpired,
