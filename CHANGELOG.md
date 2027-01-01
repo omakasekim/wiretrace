@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.1 - 2027-01-02
+
+### Security
+- "Export JSON" of a token audit held the decoded token together with its whole signature, enough to put a working token together again. It now holds only the start of the signature.
+
+### Fixed
+- Webhook replay: the copied curl command carried the signature made when the payload was last edited. Stripe and Svix (Clerk) refuse signatures older than five minutes, so the replay failed after a short break. It is now signed when you copy it.
+- Webhook replay: the command left out the provider's other headers, so GitHub receivers that need `X-GitHub-Event` and `X-GitHub-Delivery` refused it, and a dry run lost them.
+- SSE: a pasted HTTP response head counted as a malformed first frame and shifted the time to first token. An event with an empty `data:` line was called malformed, an empty `event:` field hid the event name, and decimal timings showed float noise. Frames now match the events of Node's own `EventSource` on 1,500 random streams.
+- SSE: Gemini and completions streams assembled no text, and with several answers in one stream their text was mixed.
+- Auto-repair gave up on 6 of 10 places where JSON can be cut off (after a comma, inside a key, a number or a `\u` escape). It now repairs every one, without adding data.
+- JWT: `exp` as text was reported as "no exp claim", characters outside base64url passed, the remaining time stood still while the page was open, an encrypted token (JWE) was called broken, and a pasted `Authorization: Bearer` line was not read.
+- Cookies: a pasted `Set-Cookie:` line hid the `__Host-` and `__Secure-` checks, and "Harden Cookie" gave a `__Host-` cookie that browsers refuse when it had a `Domain` or another `Path`.
+
 ## 1.3.0 - 2026-12-24
 
 ### Fixed
